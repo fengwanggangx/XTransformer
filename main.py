@@ -1,21 +1,23 @@
 
-from scripts.logs import log_print
 import argparse
 import threading
 
 from config import DEFAULT_CONFIG_PATH, load_config
 import inference
+from logging_utils import log_block
 import tokenizer
 import train
 
 
 def print_run_settings(title, rows):
-    output = log_print if title == "Training" else print
-    output("", flush=True)
-    output(f"=== {title} settings ===", flush=True)
-    for name, value in rows:
-        output(f"{name}: {value}", flush=True)
-    output("", flush=True)
+    lines = ["", f"=== {title} settings ==="]
+    lines.extend(f"{name}: {value}" for name, value in rows)
+    lines.append("")
+    if title == "Training":
+        log_block(lines, flush=True)
+    else:
+        for line in lines:
+            print(line, flush=True)
 
 
 def confirm_execution(yes=False):
@@ -252,12 +254,20 @@ def entry():
             mode=args.mode,
             checkpoint=args.load_checkpoint or checkpoint_path,
         )
-        save_checkpoint_path = cfg.get_checkpoint_path(
-            mode=args.mode,
-            checkpoint=args.save_checkpoint or checkpoint_path,
-        )
         checkpoint_info = train.inspect_checkpoint(load_checkpoint_path)
         checkpoint_mode = checkpoint_info.get("mode")
+        if (
+            not args.no_resume
+            and checkpoint_mode is not None
+            and checkpoint_mode != args.mode
+            and args.save_checkpoint is None
+        ):
+            save_checkpoint_path = cfg.get_checkpoint_path(mode=args.mode)
+        else:
+            save_checkpoint_path = cfg.get_checkpoint_path(
+                mode=args.mode,
+                checkpoint=args.save_checkpoint or checkpoint_path,
+            )
         can_resume_step = (
             not args.no_resume
             and not checkpoint_info.get("error")

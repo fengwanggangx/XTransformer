@@ -53,13 +53,25 @@ def apply_rotary_pos_emb(query, key, cos, sin):
     return query, key
 
 
-def attention(query, key, value, mask=None, dropout=None):
+def attention(query, key, value, mask=None, dropout=None, use_sdpa=False):
+    if use_sdpa:
+        dropout_p = dropout.p if (dropout is not None and dropout.training) else 0.0
+        attn_mask = mask.to(dtype=torch.bool) if mask is not None else None
+        out = F.scaled_dot_product_attention(
+            query,
+            key,
+            value,
+            attn_mask=attn_mask,
+            dropout_p=dropout_p,
+        )
+        return out, None
+
     d_k = query.size(-1)
     scores = torch.matmul(query, key.transpose(-2, -1)) / math.sqrt(d_k)
     if mask is not None:
         scores = scores.masked_fill(mask == 0, torch.finfo(scores.dtype).min)
 
-    p_attn = F.softmax(scores, dim = -1)
+    p_attn = F.softmax(scores, dim=-1)
 
     if dropout is not None:
         p_attn = dropout(p_attn)
@@ -113,8 +125,8 @@ class MultiHeadAttention(nn.Module):
                 )
             mask = mask.unsqueeze(1)
 
-        x, p_attn = attention(q, k, v, mask=mask, dropout=self.dropout)
-        self.attn = p_attn.detach() if self.debug else None
+        x, p_attn = attention(q, k, v, mask=mask, dropout=self.dropout, use_sdpa=not self.debug)
+        self.attn = p_attn.detach() if (self.debug and p_attn is not None) else None
         x = x.transpose(1, 2).contiguous().view(batch_size, -1, self.n_head * self.d_head)
         x = self.linears[-1](x)
         if use_cache:

@@ -1,4 +1,4 @@
-from scripts.logs import log_print as print
+from logging_utils import log_print as print
 from itertools import islice
 import math
 import os
@@ -24,21 +24,27 @@ from reproducibility import (
 )
 
 
-MODEL_CONFIG_KEYS = (
-    "d_embed",
-    "vocab_size",
-    "max_seq_len",
-    "n_heads",
-    "n_layers",
-    "d_ff",
-    "dropout",
-    "padding_idx",
-    "ignore_index",
-)
-
-
 def build_model_config(cfg):
     return checkpoint_model_config(cfg)
+
+
+def build_optimizer(cfg, model):
+    decay_params = []
+    no_decay_params = []
+    for param in model.parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim >= 2:
+            decay_params.append(param)
+        else:
+            no_decay_params.append(param)
+
+    param_groups = []
+    if decay_params:
+        param_groups.append({"params": decay_params, "weight_decay": cfg.train.weight_decay})
+    if no_decay_params:
+        param_groups.append({"params": no_decay_params, "weight_decay": 0.0})
+    return torch.optim.AdamW(param_groups, lr=cfg.train.learning_rate)
 
 
 def normalize_int(name, value, minimum):
@@ -203,7 +209,14 @@ def load_checkpoint(cfg, path, model, optimizer=None, scaler=None, scheduler=Non
         return 0, checkpoint_mode
 
     if optimizer is not None and "optimizer_state_dict" in checkpoint:
-        optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        try:
+            optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
+        except ValueError as exc:
+            warnings.warn(
+                f"{path} optimizer_state_dict is incompatible ({exc}); resetting optimizer state",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     if scaler is not None and "scaler_state_dict" in checkpoint:
         scaler.load_state_dict(checkpoint["scaler_state_dict"])
     step = int(checkpoint.get("step", 0))
@@ -361,10 +374,10 @@ def train(
         )
 
     model = make_model(cfg)
-    optimizer = torch.optim.AdamW(
-        model.parameters(), lr=cfg.train.learning_rate, weight_decay=cfg.train.weight_decay,
-    )
-    scheduler = build_lr_scheduler(cfg, optimizer, max_steps=max_steps)
+    optimizer = build_optimizer(cfg, model)
+    configured_lr_decay_steps = normalize_int("lr_decay_steps", cfg.train.lr_decay_steps, 0)
+    scheduler_max_steps = configured_lr_decay_steps if configured_lr_decay_steps > 0 else max_steps
+    scheduler = build_lr_scheduler(cfg, optimizer, max_steps=scheduler_max_steps)
     use_amp = cfg.device.type == "cuda"
     scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
 
@@ -385,6 +398,16 @@ def train(
         )
         if checkpoint_mode is not None and checkpoint_mode != mode and not explicit_save_checkpoint:
             save_checkpoint_path = cfg.get_checkpoint_path(mode=mode)
+        saved_lr_decay_steps = resumed_training_state.get("lr_decay_steps")
+        if (
+            configured_lr_decay_steps == 0
+            and saved_lr_decay_steps is not None
+            and int(saved_lr_decay_steps) > 0
+            and int(saved_lr_decay_steps) != scheduler_max_steps
+        ):
+            scheduler_max_steps = normalize_int("lr_decay_steps", saved_lr_decay_steps, 1)
+            scheduler = build_lr_scheduler(cfg, optimizer, max_steps=scheduler_max_steps)
+            advance_scheduler_to_step(scheduler, step)
 
     data_key = mode + ":" + os.path.normcase(str(Path(data_path).resolve()))
     data_states, selected_data_state = select_data_state(
@@ -412,9 +435,10 @@ def train(
     model.train()
     optimizer.zero_grad(set_to_none=True)
 
-    started_at = time.time()
+    started_at = None
     running_loss = 0.0
     running_tokens = 0
+    last_saved_step = None
 
     def optimizer_step():
         scaler.unscale_(optimizer)
@@ -430,10 +454,12 @@ def train(
         return optimizer_stepped
 
     def save_training_checkpoint():
+        nonlocal last_saved_step
         training_state = {
             "data_config": data_config,
             "epoch": epoch,
             "batches_in_epoch": batches_in_epoch,
+            "lr_decay_steps": scheduler_max_steps,
             "epoch_generator_state": (
                 epoch_generator_state
                 if epoch_generator_state is not None
@@ -452,6 +478,7 @@ def train(
             cfg, save_checkpoint_path, model, optimizer, scaler, step, mode,
             scheduler, training_state=training_state,
         )
+        last_saved_step = step
 
     def after_optimizer_step():
         nonlocal running_loss, running_tokens
@@ -500,6 +527,8 @@ def train(
         if resume_rng_state is not None:
             restore_rng_state(resume_rng_state)
             resume_rng_state = None
+        if started_at is None:
+            started_at = time.time()
 
         has_batch = batches_in_epoch > 0
         while step < max_steps:
@@ -516,6 +545,7 @@ def train(
             )
             if window_tokens == 0:
                 raise ValueError("gradient accumulation window has no trainable tokens")
+            window_loss = 0.0
             for batch in batches:
                 input_ids = batch["input_ids"].to(cfg.device, non_blocking=True)
                 labels = batch["labels"].to(cfg.device, non_blocking=True)
@@ -531,10 +561,11 @@ def train(
                     loss = loss_sum / window_tokens
 
                 scaler.scale(loss).backward()
-                running_loss += loss_sum.item()
-            running_tokens += window_tokens
+                window_loss += loss_sum.item()
 
             if optimizer_step():
+                running_loss += window_loss
+                running_tokens += window_tokens
                 step += 1
                 after_optimizer_step()
         if not has_batch:
@@ -545,7 +576,8 @@ def train(
         batches_in_epoch = 0
         epoch_generator_state = None
 
-    save_training_checkpoint()
+    if step > start_step and last_saved_step != step:
+        save_training_checkpoint()
     print(
         f"train complete: step={step}, trained_total_steps={step}, "
         f"run_steps={max(step - start_step, 0)}, checkpoint={save_checkpoint_path}",

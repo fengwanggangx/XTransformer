@@ -63,9 +63,11 @@ def main():
     label = sys.argv[3]
     interval = float(sys.argv[4])
     total_bytes = os.path.getsize(corpus_path) if os.path.exists(corpus_path) else None
+    wait_object_0 = 0x00000000
+    synchronize = 0x00100000
     process_query_limited_information = 0x1000
     handle = ctypes.windll.kernel32.OpenProcess(
-        process_query_limited_information,
+        process_query_limited_information | synchronize,
         False,
         pid,
     )
@@ -73,33 +75,39 @@ def main():
         print(f"{label}: elapsed=0s", flush=True)
         return
 
-    started_at = time.monotonic()
-    start_read_bytes = read_bytes(handle)
-    while True:
-        time.sleep(interval)
-        elapsed = max(time.monotonic() - started_at, 1e-6)
-        current_read_bytes = read_bytes(handle)
-        if current_read_bytes is None or start_read_bytes is None or total_bytes is None:
-            print(f"{label}: elapsed={format_duration(elapsed)}", flush=True)
-            continue
+    try:
+        started_at = time.monotonic()
+        start_read_bytes = read_bytes(handle)
+        timeout_ms = max(int(interval * 1000), 1)
+        while True:
+            wait_result = ctypes.windll.kernel32.WaitForSingleObject(handle, timeout_ms)
+            if wait_result == wait_object_0:
+                break
+            elapsed = max(time.monotonic() - started_at, 1e-6)
+            current_read_bytes = read_bytes(handle)
+            if current_read_bytes is None or start_read_bytes is None or total_bytes is None:
+                print(f"{label}: elapsed={format_duration(elapsed)}", flush=True)
+                continue
 
-        read_size = max(current_read_bytes - start_read_bytes, 0)
-        shown_size = min(read_size, total_bytes)
-        percent = shown_size / max(total_bytes, 1) * 100
-        speed = read_size / elapsed
-        eta = (
-            format_duration((total_bytes - shown_size) / speed)
-            if speed > 0 and shown_size < total_bytes
-            else "0s"
-        )
-        status = (
-            f"{label}: read={format_bytes(shown_size)}/{format_bytes(total_bytes)} "
-            f"({percent:.1f}%) speed={format_bytes(speed)}/s "
-            f"elapsed={format_duration(elapsed)} eta={eta}"
-        )
-        if read_size > total_bytes:
-            status += " corpus_read_complete"
-        print(status, flush=True)
+            read_size = max(current_read_bytes - start_read_bytes, 0)
+            shown_size = min(read_size, total_bytes)
+            percent = shown_size / max(total_bytes, 1) * 100
+            speed = read_size / elapsed
+            eta = (
+                format_duration((total_bytes - shown_size) / speed)
+                if speed > 0 and shown_size < total_bytes
+                else "0s"
+            )
+            status = (
+                f"{label}: read={format_bytes(shown_size)}/{format_bytes(total_bytes)} "
+                f"({percent:.1f}%) speed={format_bytes(speed)}/s "
+                f"elapsed={format_duration(elapsed)} eta={eta}"
+            )
+            if read_size > total_bytes:
+                status += " corpus_read_complete"
+            print(status, flush=True)
+    finally:
+        ctypes.windll.kernel32.CloseHandle(handle)
 
 
 if __name__ == "__main__":

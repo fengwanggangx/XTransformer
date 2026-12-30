@@ -78,16 +78,28 @@ class TDataSet(IterableDataset):
         for f in files:
             suffix = f.suffix.lower()
             if suffix == ".jsonl":
-                records = self.read_jsonl(f)
+                with f.open("r", encoding="utf-8") as stream:
+                    for line_no, line in enumerate(stream, start=1):
+                        line = line.strip()
+                        if not line:
+                            continue
+                        if record_index % num_workers == worker_id:
+                            try:
+                                yield json.loads(line)
+                            except json.JSONDecodeError as exc:
+                                raise ValueError(f"invalid jsonl at {f}:{line_no}") from exc
+                        record_index += 1
             elif suffix == ".txt":
-                records = self.read_txt(f)
+                with f.open("r", encoding="utf-8") as stream:
+                    for line in stream:
+                        text = line.strip()
+                        if not text:
+                            continue
+                        if record_index % num_workers == worker_id:
+                            yield {"text": text}
+                        record_index += 1
             else:
                 continue
-
-            for record in records:
-                if record_index % num_workers == worker_id:
-                    yield record
-                record_index += 1
 
     def get_path_files(self, path):
         if path.is_file():
@@ -258,6 +270,10 @@ class TDataSet(IterableDataset):
 
         user_ids = ids[user_pos:assistant_pos]
         user_mask = loss_mask[user_pos:assistant_pos]
+        if self.SEP in user_ids:
+            user_end = user_ids.index(self.SEP) + 1
+            user_ids = user_ids[:user_end]
+            user_mask = user_mask[:user_end]
         assistant_ids = ids[assistant_pos:]
         assistant_mask = loss_mask[assistant_pos:]
 

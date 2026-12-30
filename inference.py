@@ -9,7 +9,7 @@ import torch.nn.functional as F
 from checkpoint import load_model_state, validate_checkpoint_config
 from config import load_config
 from model import make_model, zero_padding_embedding
-from reproducibility import seed_everything
+from reproducibility import normalize_seed
 from tokenizer import encode_content, tokenizer_load
 
 
@@ -147,8 +147,11 @@ class InferenceSession:
             stop_token_ids=stop_token_ids,
             stop_at_sep=stop_at_sep,
         )
+        generator = None
         if seed is not None:
-            seed_everything(seed)
+            normalized_seed = normalize_seed(seed)
+            generator = torch.Generator(device=cfg.device)
+            generator.manual_seed(normalized_seed)
         input_ids = build_prompt(cfg, self.tokenizer, prompt, system=system)
         generated = []
         next_logits, past_key_values = self.build_cache_from_context(input_ids, max_seq_len)
@@ -157,7 +160,7 @@ class InferenceSession:
             if temperature and temperature > 0:
                 sample_logits = filter_logits(cfg, next_logits / temperature, top_k=top_k, top_p=top_p)
                 probs = F.softmax(sample_logits, dim=-1)
-                next_id = int(torch.multinomial(probs, num_samples=1).item())
+                next_id = int(torch.multinomial(probs, num_samples=1, generator=generator).item())
             else:
                 next_id = int(torch.argmax(next_logits).item())
 

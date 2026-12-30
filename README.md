@@ -252,4 +252,3 @@ Use `--seed` for reproducible sampling:
 ```bash
 python main.py infer --checkpoint model/checkpoints/sft_single.pt --prompt "Explain RoPE." --seed 42
 ```
-# XTransformer

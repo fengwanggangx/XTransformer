@@ -40,6 +40,7 @@ class TrainConfig:
     weight_decay: float
     grad_accum_steps: int
     warmup_steps: int
+    lr_decay_steps: int
     min_lr_ratio: float
     max_grad_norm: float
     ignore_index: int
@@ -383,6 +384,7 @@ def load_config(path=None):
             weight_decay=float(train["weight_decay"]),
             grad_accum_steps=int(train["grad_accum_steps"]),
             warmup_steps=int(train["warmup_steps"]),
+            lr_decay_steps=int(train.get("lr_decay_steps", 0)),
             min_lr_ratio=float(train["min_lr_ratio"]),
             max_grad_norm=float(train["max_grad_norm"]),
             ignore_index=int(train["ignore_index"]),

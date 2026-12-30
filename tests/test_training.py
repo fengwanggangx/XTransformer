@@ -13,6 +13,7 @@ import sentencepiece as spm
 import torch
 
 import inference
+import logging_utils
 import train
 from checkpoint import validate_checkpoint_config
 from config import load_config
@@ -47,6 +48,8 @@ class ToyModel(torch.nn.Module):
 class TrainingRegressionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
+        cls.previous_logging = logging_utils.FILE_LOGGING_ENABLED
+        logging_utils.FILE_LOGGING_ENABLED = False
         cls.previous_threads = torch.get_num_threads()
         torch.set_num_threads(1)
         cls.tokenizer_bytes = cls.make_tokenizer(
@@ -59,6 +62,7 @@ class TrainingRegressionTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         torch.set_num_threads(cls.previous_threads)
+        logging_utils.FILE_LOGGING_ENABLED = cls.previous_logging
 
     @staticmethod
     def make_tokenizer(sentence):
@@ -356,6 +360,59 @@ class TrainingRegressionTest(unittest.TestCase):
         restore_rng_state(state)
         self.assertEqual(random.random(), expected_python)
         self.assertTrue(torch.equal(torch.rand(5), expected_torch))
+
+    def test_optimizer_excludes_1d_parameters_from_weight_decay(self):
+        model = make_model(self.cfg)
+        optimizer = train.build_optimizer(self.cfg, model)
+        self.assertEqual(len(optimizer.param_groups), 2)
+        decay_group, no_decay_group = optimizer.param_groups
+        self.assertEqual(decay_group["weight_decay"], self.cfg.train.weight_decay)
+        self.assertEqual(no_decay_group["weight_decay"], 0.0)
+        self.assertTrue(all(param.ndim >= 2 for param in decay_group["params"]))
+        self.assertTrue(all(param.ndim < 2 for param in no_decay_group["params"]))
+
+    def test_train_steps_resume_keeps_lr_monotonic_without_sawtooth_jump(self):
+        path = self.root / "lr_resume.pt"
+        self.run_training(path, train_steps=4)
+        first_lr = torch.load(path, weights_only=True)["optimizer_state_dict"]["param_groups"][0]["lr"]
+        expected_min_lr = self.cfg.train.learning_rate * self.cfg.train.min_lr_ratio
+        self.assertAlmostEqual(first_lr, expected_min_lr, places=7)
+
+        self.run_training(path, resume=True, train_steps=2)
+        second_lr = torch.load(path, weights_only=True)["optimizer_state_dict"]["param_groups"][0]["lr"]
+        self.assertAlmostEqual(second_lr, expected_min_lr, places=7)
+
+    def test_final_checkpoint_skips_duplicate_and_zero_step_saves(self):
+        path = self.root / "dedup.pt"
+        self.cfg.train.save_steps = 2
+        with patch.object(train, "save_checkpoint", wraps=train.save_checkpoint) as spy:
+            self.run_training(path, max_steps=2)
+        self.assertEqual(spy.call_count, 1)
+
+        with patch.object(train, "save_checkpoint", wraps=train.save_checkpoint) as spy:
+            self.run_training(path, resume=True, max_steps=2)
+        self.assertEqual(spy.call_count, 0)
+
+    def test_inference_generate_seed_is_reproducible_without_mutating_global_rng(self):
+        path = self.root / "infer.pt"
+        self.save_initial_checkpoint(path)
+        session = inference.InferenceSession(self.cfg, str(path))
+
+        torch.manual_seed(777)
+        random.seed(777)
+        expected_torch = torch.rand(4)
+        expected_python = random.random()
+
+        torch.manual_seed(777)
+        random.seed(777)
+        out_a = session.generate("alpha", max_new_tokens=4, temperature=0.9, seed=123)
+        out_b = session.generate("alpha", max_new_tokens=4, temperature=0.9, seed=123)
+        actual_torch = torch.rand(4)
+        actual_python = random.random()
+
+        self.assertEqual(out_a, out_b)
+        self.assertTrue(torch.equal(actual_torch, expected_torch))
+        self.assertEqual(actual_python, expected_python)
 
 
 class EvaluationRegressionTest(unittest.TestCase):

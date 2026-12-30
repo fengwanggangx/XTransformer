@@ -191,6 +191,26 @@ class ModelCoreTest(unittest.TestCase):
             )
         )
 
+    def test_sdpa_matches_manual_attention_output(self):
+        cfg_sdpa = small_cfg()
+        cfg_sdpa.runtime.debug = False
+        seed_everything(99)
+        model_sdpa = small_model(cfg_sdpa)
+
+        cfg_manual = small_cfg()
+        cfg_manual.runtime.debug = True
+        seed_everything(99)
+        model_manual = small_model(cfg_manual)
+
+        input_ids = torch.tensor([[2, 8, 9, 10, 0], [2, 8, 9, 10, 11]], device=cfg_sdpa.device)
+        with torch.no_grad():
+            logits_sdpa = model_sdpa(input_ids)
+            logits_manual = model_manual(input_ids)
+
+        torch.testing.assert_close(logits_sdpa, logits_manual, atol=1e-5, rtol=1e-5)
+        self.assertIsNone(model_sdpa.decoder.layers[0].self_attn.attn)
+        self.assertIsNotNone(model_manual.decoder.layers[0].self_attn.attn)
+
 
 class InferenceContractTest(unittest.TestCase):
     def test_session_cache_key_changes_when_config_values_change(self):
@@ -346,6 +366,24 @@ class DataContractTest(unittest.TestCase):
         )
         for index in range(assistant_index):
             self.assertEqual(labels[index], cfg.train.ignore_index)
+
+    def test_truncated_sft_with_intervening_system_message_keeps_clean_user_turn(self):
+        dataset = self.dataset(8)
+        sample = dataset.build_multi_turn_samples(
+            {
+                "messages": [
+                    {"role": "user", "content": "abcdefghij"},
+                    {"role": "system", "content": "system note"},
+                    {"role": "assistant", "content": "xy"},
+                ]
+            }
+        )
+        self.assertIsNotNone(sample)
+        self.assertNotIn(dataset.SYSTEM, sample["input_ids"])
+        assistant_pos = sample["input_ids"].index(dataset.ASSISTANT)
+        self.assertEqual(sample["input_ids"][0], dataset.BOS)
+        self.assertEqual(sample["input_ids"][1], dataset.USER)
+        self.assertEqual(sample["input_ids"][assistant_pos - 1], dataset.SEP)
 
 
 if __name__ == "__main__":

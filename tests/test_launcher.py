@@ -13,12 +13,16 @@ import torch
 import yaml
 
 from config import build_paths, load_config
+import logging_utils
 from scripts import train as launcher
 from main import wait_after_training
 
 
 class TrainingLauncherTest(unittest.TestCase):
     def setUp(self):
+        log_env = patch.dict(os.environ, {logging_utils.DISABLE_FILE_LOG_ENV: "1"})
+        log_env.start()
+        self.addCleanup(log_env.stop)
         self.directory = tempfile.TemporaryDirectory(prefix="launcher with spaces ")
         self.addCleanup(self.directory.cleanup)
         self.root = Path(self.directory.name)
@@ -135,6 +139,7 @@ class TrainingLauncherTest(unittest.TestCase):
         with patch.object(launcher, "load_config", return_value=self.cfg), \
                 patch.object(launcher, "check_inputs", side_effect=ValueError("invalid tokenizer")), \
                 patch.object(launcher.subprocess, "run") as run, \
+                contextlib.redirect_stdout(io.StringIO()), \
                 contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(launcher.main([]), 1)
         run.assert_not_called()

@@ -13,8 +13,8 @@ import torch
 
 from config import DEFAULT_CONFIG_PATH, TRAIN_LANGUAGES, TRAIN_MODES, load_config
 from data import TDataSet
+from logging_utils import log_print as print
 from tokenizer import tokenizer_load
-from scripts.logs import log_print as print
 
 
 def positive_int(value):
