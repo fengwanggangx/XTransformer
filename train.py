@@ -1,4 +1,5 @@
 from logging_utils import log_print as print
+from dataclasses import replace
 from itertools import islice
 import math
 import os
@@ -15,6 +16,7 @@ from config import checkpoint_model_config, load_config
 from checkpoint import load_model_state, tokenizer_fingerprint, validate_checkpoint_config
 from data import TDataSet
 from model import make_model, zero_padding_embedding
+from tokenizer import load_tokenizer_snapshot
 from reproducibility import (
     build_torch_generator,
     capture_rng_state,
@@ -130,7 +132,7 @@ def evaluate(cfg, model, dataloader, max_batches=None, skip_batches=0):
     return total_loss / total_tokens if total_tokens else None
 
 
-def save_checkpoint(cfg, path, model, optimizer, scaler, step, mode, scheduler=None, training_state=None):
+def save_checkpoint(cfg, path, model, optimizer, scaler, step, mode, scheduler=None, training_state=None, *, tokenizer_sha256=None):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     checkpoint = {
@@ -140,7 +142,7 @@ def save_checkpoint(cfg, path, model, optimizer, scaler, step, mode, scheduler=N
         "model_config": build_model_config(cfg),
         "model_state_dict": model.state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
-        "tokenizer_sha256": tokenizer_fingerprint(cfg),
+        "tokenizer_sha256": tokenizer_sha256 or tokenizer_fingerprint(cfg),
     }
     if scaler is not None:
         checkpoint["scaler_state_dict"] = scaler.state_dict()
@@ -186,7 +188,7 @@ def inspect_checkpoint(path):
     return info
 
 
-def load_checkpoint(cfg, path, model, optimizer=None, scaler=None, scheduler=None, map_location=None, mode=None, required=True, training_state=None):
+def load_checkpoint(cfg, path, model, optimizer=None, scaler=None, scheduler=None, map_location=None, mode=None, required=True, training_state=None, *, tokenizer_sha256=None):
     map_location = "cpu" if map_location is None else map_location
     path = Path(path)
     if not path.exists():
@@ -195,7 +197,7 @@ def load_checkpoint(cfg, path, model, optimizer=None, scaler=None, scheduler=Non
         return 0, None
 
     checkpoint = torch.load(path, map_location=map_location, weights_only=True)
-    validate_checkpoint_config(checkpoint, cfg, source=str(path))
+    validate_checkpoint_config(checkpoint, cfg, source=str(path), tokenizer_sha256=tokenizer_sha256)
     load_model_state(model, checkpoint["model_state_dict"], source=str(path))
     zero_padding_embedding(model)
 
@@ -299,6 +301,7 @@ def train(
     eval_batches=None,
     seed=None,
     reset_data_state=False,
+    language=None,
 ):
     max_steps = cfg.train.max_steps if max_steps is None else max_steps
     batch_size = cfg.train.batch_size if batch_size is None else batch_size
@@ -349,7 +352,20 @@ def train(
                 start_step_for_target = int(checkpoint_info.get("step", 0))
         max_steps = normalize_int("max_steps", start_step_for_target + train_steps, 1)
 
+    # Record the effective run without changing the caller's YAML defaults.
+    cfg = replace(
+        cfg,
+        runtime=replace(cfg.runtime, seed=seed),
+        train=replace(
+            cfg.train, mode=mode, language=cfg.train.language if language is None else language,
+            data_path=str(data_path), max_steps=max_steps, batch_size=batch_size,
+            num_workers=num_workers, grad_accum_steps=grad_accum_steps,
+            eval_data_path=str(eval_data_path or ""), eval_steps=eval_steps, eval_batches=eval_batches,
+        ),
+    )
+    tokenizer, tokenizer_sha256 = load_tokenizer_snapshot(cfg)
     dataset = TDataSet(cfg, data_path, mode=mode)
+    dataset.tokenizer = tokenizer
     data_config = build_data_config(dataset, batch_size, num_workers, grad_accum_steps, seed)
     dataloader = DataLoader(
         dataset,
@@ -363,6 +379,7 @@ def train(
     eval_dataloader = None
     if eval_data_path:
         eval_dataset = TDataSet(cfg, eval_data_path, mode=mode)
+        eval_dataset.tokenizer = tokenizer
         eval_dataloader = DataLoader(
             eval_dataset,
             batch_size=batch_size,
@@ -395,6 +412,7 @@ def train(
             mode=mode,
             required=explicit_load_checkpoint,
             training_state=resumed_training_state,
+            tokenizer_sha256=tokenizer_sha256,
         )
         if checkpoint_mode is not None and checkpoint_mode != mode and not explicit_save_checkpoint:
             save_checkpoint_path = cfg.get_checkpoint_path(mode=mode)
@@ -409,6 +427,7 @@ def train(
             scheduler = build_lr_scheduler(cfg, optimizer, max_steps=scheduler_max_steps)
             advance_scheduler_to_step(scheduler, step)
 
+    cfg.train.lr_decay_steps = scheduler_max_steps
     data_key = mode + ":" + os.path.normcase(str(Path(data_path).resolve()))
     data_states, selected_data_state = select_data_state(
         resumed_training_state, data_key, data_config, reset=reset_data_state,
@@ -426,10 +445,10 @@ def train(
     print(
         f"training progress: start_step={start_step} "
         f"planned_train_steps={planned_train_steps} "
-        f"target_total_steps={max_steps}",
+        f"target_total_steps={max_steps} lr_decay_steps={scheduler_max_steps}",
         flush=True,
     )
-    if batches_in_epoch:
+    if planned_train_steps and batches_in_epoch:
         print(f"resuming data: epoch={epoch} replay_batches={batches_in_epoch}", flush=True)
 
     model.train()
@@ -476,7 +495,7 @@ def train(
         training_state["active_data_key"] = data_key
         save_checkpoint(
             cfg, save_checkpoint_path, model, optimizer, scaler, step, mode,
-            scheduler, training_state=training_state,
+            scheduler, training_state=training_state, tokenizer_sha256=tokenizer_sha256,
         )
         last_saved_step = step
 
@@ -578,9 +597,13 @@ def train(
 
     if step > start_step and last_saved_step != step:
         save_training_checkpoint()
+    save_status = (
+        f"checkpoint={save_checkpoint_path}" if last_saved_step is not None
+        else "no checkpoint saved (no optimizer steps)"
+    )
     print(
         f"train complete: step={step}, trained_total_steps={step}, "
-        f"run_steps={max(step - start_step, 0)}, checkpoint={save_checkpoint_path}",
+        f"run_steps={step - start_step}, {save_status}",
         flush=True,
     )
     return model

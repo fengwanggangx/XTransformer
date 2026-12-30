@@ -1,5 +1,6 @@
 from pathlib import Path
 import ctypes
+import hashlib
 import os
 import subprocess
 import sys
@@ -289,11 +290,17 @@ def encode_content(cfg, tokenizer, text):
     ]
 
 
-def tokenizer_load(cfg, model_path=None):
+def load_tokenizer_snapshot(cfg, model_path=None):
     model_path = cfg.paths.tokenizer_model_path if model_path is None else model_path
-    tokenizer = spm.SentencePieceProcessor()
-    tokenizer.Load(model_path)
+    # Decode and fingerprint exactly the same bytes, even if the file is replaced.
+    model_bytes = Path(model_path).read_bytes()
+    tokenizer = spm.SentencePieceProcessor(model_proto=model_bytes)
     validate_special_tokens(tokenizer, cfg)
+    return tokenizer, hashlib.sha256(model_bytes).hexdigest()
+
+
+def tokenizer_load(cfg, model_path=None):
+    tokenizer, _ = load_tokenizer_snapshot(cfg, model_path)
     return tokenizer
 
 

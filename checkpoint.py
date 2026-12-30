@@ -40,7 +40,7 @@ def tokenizer_fingerprint(cfg):
     return digest.hexdigest()
 
 
-def validate_checkpoint_tokenizer(checkpoint, cfg, source):
+def validate_checkpoint_tokenizer(checkpoint, cfg, source, tokenizer_sha256=None):
     saved_tokens = checkpoint.get("config", {}).get("tokens")
     current_tokens = asdict(cfg.tokens)
     if saved_tokens is None:
@@ -73,12 +73,12 @@ def validate_checkpoint_tokenizer(checkpoint, cfg, source):
             RuntimeWarning,
             stacklevel=3,
         )
-    elif saved_fingerprint != tokenizer_fingerprint(cfg):
+    elif saved_fingerprint != (tokenizer_sha256 or tokenizer_fingerprint(cfg)):
         raise RuntimeError(f"checkpoint tokenizer fingerprint mismatch: {source}")
 
 
-def validate_checkpoint_config(checkpoint, cfg, source="checkpoint"):
-    validate_checkpoint_tokenizer(checkpoint, cfg, source)
+def validate_checkpoint_config(checkpoint, cfg, source="checkpoint", tokenizer_sha256=None):
+    validate_checkpoint_tokenizer(checkpoint, cfg, source, tokenizer_sha256)
     saved_config = checkpoint.get("model_config")
     if not saved_config:
         warnings.warn(

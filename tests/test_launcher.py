@@ -107,10 +107,12 @@ class TrainingLauncherTest(unittest.TestCase):
         self.assertNotIn("--keep-alive", command)
 
     def test_completed_training_waits_for_explicit_exit(self):
+        console = io.StringIO()
         with patch("builtins.input", side_effect=["", "unknown", "exit"]) as prompt, \
-                contextlib.redirect_stdout(io.StringIO()):
+                contextlib.redirect_stdout(console):
             wait_after_training(object())
         self.assertEqual(prompt.call_count, 3)
+        self.assertNotIn("checkpoint saved", console.getvalue())
 
     def test_closed_stdin_waits_without_spinning(self):
         with patch("builtins.input", side_effect=EOFError), \
@@ -183,7 +185,15 @@ class TrainingLauncherTest(unittest.TestCase):
                 text=True, encoding="utf-8", errors="replace", timeout=60,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertEqual(torch.load(output, weights_only=True)["step"], expected_step)
+            checkpoint = torch.load(output, weights_only=True)
+            self.assertEqual(checkpoint["step"], expected_step)
+            settings = checkpoint["config"]["train"]
+            self.assertEqual(settings["language"], "chinese")
+            self.assertEqual(settings["batch_size"], 1)
+            self.assertEqual(settings["grad_accum_steps"], 4)
+            self.assertEqual(settings["max_steps"], expected_step)
+            self.assertEqual(settings["data_path"], str(self.chinese))
+            self.assertIn(f"max_steps: {expected_step}\n", result.stdout)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import contextlib
 import copy
+import hashlib
 import io
 import json
 import math
@@ -254,6 +255,47 @@ class TrainingRegressionTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "tokenizer fingerprint mismatch"):
             inference.load_model(self.cfg, path)
 
+    def test_training_and_validation_pin_tokenizer_bytes_before_first_batch(self):
+        path = self.root / "pinned.pt"
+        baseline = self.root / "baseline.pt"
+        options = dict(max_steps=2, eval_data_path=self.data_path, eval_steps=1, eval_batches=1)
+        self.run_training(baseline, **options)
+        tokenizer_path = Path(self.cfg.paths.tokenizer_model_path)
+        original_evaluate = train.evaluate
+
+        def replace_before_validation(cfg, model, dataloader, **kwargs):
+            tokenizer_path.write_bytes(self.other_tokenizer_bytes)
+            self.assertEqual(dataloader.dataset.tokenizer.serialized_model_proto(), self.tokenizer_bytes)
+            return original_evaluate(cfg, model, dataloader, **kwargs)
+
+        with patch.object(train, "evaluate", side_effect=replace_before_validation) as evaluate:
+            self.run_training(path, **options)
+        self.assertEqual(evaluate.call_count, 2)
+        saved = torch.load(path, weights_only=True)
+        self.assertEqual(saved["tokenizer_sha256"], hashlib.sha256(self.tokenizer_bytes).hexdigest())
+        self.assert_nested_equal(saved["model_state_dict"], torch.load(baseline, weights_only=True)["model_state_dict"])
+        with self.assertRaisesRegex(RuntimeError, "tokenizer fingerprint mismatch"):
+            inference.InferenceSession(self.cfg, path)
+
+    def test_checkpoint_records_effective_overrides_without_mutating_defaults(self):
+        defaults = self.cfg.to_dict()
+        path = self.root / "settings.pt"
+        data = self.root / "single.jsonl"
+        data.write_text(json.dumps({"instruction": "alpha", "response": "yes"}), encoding="utf-8")
+        options = dict(
+            mode="sft_single", language="english", data_path=data, seed=123, batch_size=1,
+            grad_accum_steps=3, num_workers=0, eval_data_path=data, eval_steps=2, eval_batches=1,
+        )
+        self.run_training(path, train_steps=1, **options)
+        self.run_training(path, resume=True, train_steps=2, **options)
+        saved = torch.load(path, weights_only=True)["config"]
+        self.assertEqual(saved["runtime"]["seed"], 123)
+        expected = {**defaults["train"], **options, "data_path": str(data), "eval_data_path": str(data),
+                    "max_steps": 3, "lr_decay_steps": 1}
+        del expected["seed"]
+        self.assertEqual(saved["train"], expected)
+        self.assertEqual(self.cfg.to_dict(), defaults)
+
     def test_checkpoint_rejects_changed_role_ids_and_token_strings(self):
         path = self.root / "saved.pt"
         self.save_initial_checkpoint(path)
@@ -392,6 +434,45 @@ class TrainingRegressionTest(unittest.TestCase):
         with patch.object(train, "save_checkpoint", wraps=train.save_checkpoint) as spy:
             self.run_training(path, resume=True, max_steps=2)
         self.assertEqual(spy.call_count, 0)
+
+    def test_zero_steps_do_not_report_a_new_checkpoint(self):
+        path = self.root / "source.pt"
+        output = self.root / "not-written.pt"
+        self.run_training(path, max_steps=1)
+        console = io.StringIO()
+        with contextlib.redirect_stdout(console):
+            train.train(
+                self.cfg, self.data_path, "pretrain", load_checkpoint_path=path,
+                save_checkpoint_path=output, max_steps=1, batch_size=1,
+            )
+        self.assertFalse(output.exists())
+        self.assertIn("run_steps=0, no checkpoint saved", console.getvalue())
+        self.assertNotIn(str(output), console.getvalue())
+        self.assertNotIn("replay_batches=", console.getvalue())
+
+    def test_cached_inference_owns_its_config_snapshot(self):
+        self.addCleanup(inference.clear_inference_session_cache)
+        path = self.root / "cached.pt"
+        self.save_initial_checkpoint(path)
+        original = copy.deepcopy(self.cfg)
+        session = inference.get_inference_session(self.cfg, path)
+        self.cfg.inference.temperature = 0.123
+        self.cfg.model.max_seq_len = 4
+        cached = inference.get_inference_session(original, path)
+        self.assertIs(cached, session)
+        self.assertEqual(cached.cfg.to_dict(), original.to_dict())
+
+    def test_seeded_inference_preserves_rng_on_cache_miss_and_hit(self):
+        self.addCleanup(inference.clear_inference_session_cache)
+        path = self.root / "cold.pt"
+        self.save_initial_checkpoint(path)
+        options = dict(checkpoint_path=path, max_new_tokens=4, seed=123)
+        before = capture_rng_state()
+        cold = inference.generate(self.cfg, "alpha", **options)
+        self.assert_nested_equal(capture_rng_state(), before)
+        warm = inference.generate(self.cfg, "alpha", **options)
+        self.assert_nested_equal(capture_rng_state(), before)
+        self.assertEqual(cold, warm)
 
     def test_inference_generate_seed_is_reproducible_without_mutating_global_rng(self):
         path = self.root / "infer.pt"

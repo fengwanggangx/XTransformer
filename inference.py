@@ -1,4 +1,5 @@
 from pathlib import Path
+from copy import deepcopy
 import hashlib
 import json
 import math
@@ -10,7 +11,7 @@ from checkpoint import load_model_state, validate_checkpoint_config
 from config import load_config
 from model import make_model, zero_padding_embedding
 from reproducibility import normalize_seed
-from tokenizer import encode_content, tokenizer_load
+from tokenizer import encode_content, load_tokenizer_snapshot
 
 
 _SESSION_CACHE = {}
@@ -40,13 +41,16 @@ def normalize_float(name, value, minimum=None, maximum=None):
     return value
 
 
-def load_model(cfg, checkpoint_path=None):
+def load_model(cfg, checkpoint_path=None, *, tokenizer_sha256=None):
     checkpoint_path = cfg.get_checkpoint_path(checkpoint=checkpoint_path)
-    model = make_model(cfg)
+    # Random initialization is discarded when the checkpoint is loaded.
+    devices = [cfg.device] if cfg.device.type == "cuda" else []
+    with torch.random.fork_rng(devices=devices):
+        model = make_model(cfg)
     path = Path(checkpoint_path)
     if path.exists():
         checkpoint = torch.load(path, map_location=cfg.device, weights_only=True)
-        validate_checkpoint_config(checkpoint, cfg, source=str(path))
+        validate_checkpoint_config(checkpoint, cfg, source=str(path), tokenizer_sha256=tokenizer_sha256)
         load_model_state(model, checkpoint["model_state_dict"], source=str(path))
         zero_padding_embedding(model)
     else:
@@ -106,11 +110,10 @@ def normalize_stop_token_ids(cfg, stop_token_ids=None, stop_at_sep=True):
 
 class InferenceSession:
     def __init__(self, cfg, checkpoint_path=None):
-        self.cfg = cfg
-        checkpoint_path = cfg.get_checkpoint_path(checkpoint=checkpoint_path)
-        self.checkpoint_path = checkpoint_path
-        self.tokenizer = tokenizer_load(cfg)
-        self.model = load_model(cfg, checkpoint_path)
+        self.cfg = deepcopy(cfg)
+        self.checkpoint_path = self.cfg.get_checkpoint_path(checkpoint=checkpoint_path)
+        self.tokenizer, tokenizer_sha256 = load_tokenizer_snapshot(self.cfg)
+        self.model = load_model(self.cfg, self.checkpoint_path, tokenizer_sha256=tokenizer_sha256)
 
     def build_cache_from_context(self, input_ids, max_seq_len):
         context = input_ids[-max_seq_len:]

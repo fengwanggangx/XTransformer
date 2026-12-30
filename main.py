@@ -31,7 +31,7 @@ def confirm_execution(yes=False):
 def wait_after_training(model):
     """Keep the trained model alive until the user explicitly stops the process."""
     print(
-        "Training finished and checkpoint saved. Process and model remain loaded. "
+        "Training finished. Process and model remain loaded. "
         "No additional steps will run. Type exit or press Ctrl+C to stop.",
         flush=True,
     )
@@ -118,7 +118,7 @@ def print_train_settings(
             ("batch_size", args.batch_size),
             ("grad_accum_steps", args.grad_accum_steps),
             ("effective_batch_samples", effective_batch),
-            ("max_steps", args.max_steps),
+            ("max_steps", target_total_steps),
             ("learning_rate", cfg.train.learning_rate),
             ("weight_decay", cfg.train.weight_decay),
             ("warmup_steps", cfg.train.warmup_steps),
@@ -299,6 +299,7 @@ def entry():
             cfg,
             data_path=data_path,
             mode=args.mode,
+            language=args.language,
             checkpoint_path=checkpoint_path,
             load_checkpoint_path=args.load_checkpoint,
             save_checkpoint_path=args.save_checkpoint,
